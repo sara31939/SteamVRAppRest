@@ -13,17 +13,21 @@ using Microsoft.Win32;
 internal static class Rules
 {
     internal static readonly string[] Defaults = { "chrome", "ChatGPT", "iCloud", "iCloudHome", "iCloudDrive", "iCloudPhotos" };
-    static readonly Regex Protected = new Regex(@"defender|msmpeng|nissrv|securityhealth|gputweak|gpu tweak|gt3|afterburner|precision x|baballonia|babylonia|babble|vrcft|vrcfacetracking|steam|openvr|vrserver|vrmonitor|vrcompositor", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Regex Protected = new Regex(@"defender|msmpeng|nissrv|securityhealth|gputweak|gpu tweak|gt3|afterburner|precision[ _-]*x|rivatuner|rtss|firestorm|thundermaster|trixx|aorus|radeon|adrenalin|nvidia|arc[ _-]*control|baballonia|babylonia|babble|vrcft|vrcfacetracking|openvr|vrserver|vrmonitor|vrcompositor|openai[.]codex", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Regex SteamProcess = new Regex(@"^(steam(?:service|webhelper|errorreporter(?:64)?)?|steamvr.*|vrserver|vrmonitor|vrcompositor|vrdashboard|vrwebhelper|vrstartup)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     internal static bool Blocked(string path, string description, string windows)
     {
         return path.StartsWith(windows.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)
-            || Protected.IsMatch(path + " " + description);
+            || Protected.IsMatch(path + " " + description)
+            || SteamProcess.IsMatch(Path.GetFileNameWithoutExtension(path))
+            || path.IndexOf("\\SteamVR\\", StringComparison.OrdinalIgnoreCase) >= 0
+            || description.IndexOf("SteamVR", StringComparison.OrdinalIgnoreCase) >= 0;
     }
 }
 
 internal sealed class Tray : ApplicationContext
 {
-    readonly string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SteamVRAppRest");
+    readonly string dir;
     readonly HashSet<string> targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     readonly NotifyIcon icon = new NotifyIcon();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
@@ -36,8 +40,11 @@ internal sealed class Tray : ApplicationContext
     string Config { get { return Path.Combine(dir, "targets.txt"); } }
     string LogPath { get { return Path.Combine(dir, "activity.log"); } }
 
-    internal Tray()
+    internal Tray() : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SteamVRAppRest")) { }
+
+    internal Tray(string dataDirectory)
     {
+        dir = dataDirectory;
         Directory.CreateDirectory(dir);
         if (File.Exists(Config)) targets.UnionWith(File.ReadAllLines(Config));
         else { targets.UnionWith(Rules.Defaults); Save(); }
@@ -46,6 +53,7 @@ internal sealed class Tray : ApplicationContext
         menu.Opening += delegate { BuildMenu(); };
         icon.Text = "SteamVR App Rest・待機中";
         icon.Visible = true;
+        Log("常駐開始 v" + Application.ProductVersion + " PID=" + Process.GetCurrentProcess().Id + " Session=" + session);
         timer.Interval = 4000;
         timer.Tick += delegate { Check(); };
         Check();
@@ -88,9 +96,12 @@ internal sealed class Tray : ApplicationContext
         list.DropDownItems.Add("実行ファイルを追加…", null, delegate {
             using (var dlg = new OpenFileDialog { Filter = "アプリ (*.exe)|*.exe" }) {
                 if (dlg.ShowDialog() != DialogResult.OK) return;
-                if (Blocked(dlg.FileName)) {
-                    MessageBox.Show("この実行ファイルは保護対象です。"); return;
-                }
+                try {
+                    if (Blocked(dlg.FileName)) {
+                        MessageBox.Show("この実行ファイルは保護対象です。"); return;
+                    }
+                } catch (IOException) { MessageBox.Show("実行ファイルを読み取れません。"); return; }
+                  catch (UnauthorizedAccessException) { MessageBox.Show("実行ファイルを読み取れません。"); return; }
                 targets.Add(dlg.FileName); Save();
             }
         });
@@ -170,7 +181,8 @@ internal sealed class Tray : ApplicationContext
         IntPtr handle = p.Handle;
         string path = p.MainModule.FileName;
         if (!(targets.Contains(path) || (Rules.Defaults.Contains(p.ProcessName, StringComparer.OrdinalIgnoreCase)
-              && targets.Contains(p.ProcessName))) || Blocked(path)) return;
+              && targets.Contains(p.ProcessName)))) return;
+        if (Blocked(path)) { Log(p.ProcessName + " 保護対象のためスキップ"); return; }
         var retained = Process.GetProcessById(p.Id);
         try {
             if (retained.StartTime == p.StartTime) {
@@ -179,18 +191,23 @@ internal sealed class Tray : ApplicationContext
             }
         } finally { if (retained != null) retained.Dispose(); }
         int count = 0;
+        int failed = 0;
         EnumWindows(delegate(IntPtr w, IntPtr data) {
             uint pid;
             GetWindowThreadProcessId(w, out pid);
-            if (pid == p.Id && IsWindowVisible(w) && IsWindowEnabled(w) && GetWindow(w, 4) == IntPtr.Zero
-                && PostMessage(w, 0x0010, IntPtr.Zero, IntPtr.Zero)) count++;
+            if (pid == p.Id && IsWindowVisible(w) && IsWindowEnabled(w) && GetWindow(w, 4) == IntPtr.Zero) {
+                if (PostMessage(w, 0x0010, IntPtr.Zero, IntPtr.Zero)) count++;
+                else { failed++; Log(p.ProcessName + " 終了要求の送信失敗 " + Marshal.GetLastWin32Error()); }
+            }
             return true;
         }, IntPtr.Zero);
         if (count > 0) Log(p.ProcessName + " 終了要求 " + count + " ウィンドウ");
+        else if (failed == 0) Log(p.ProcessName + " 終了要求なし（操作可能な通常ウィンドウなし）");
     }
 
     protected override void ExitThreadCore()
     {
+        Log("常駐終了");
         TrimRemaining(false); timer.Dispose(); icon.Visible = false; icon.Dispose(); menu.Dispose();
         base.ExitThreadCore();
     }
